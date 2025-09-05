@@ -23,9 +23,9 @@ import re
 import locale
 from typing import Tuple, Dict, Any
 import yt_dlp
-from openai import AsyncOpenAI
+from openai import OpenAI
 
-# Set UTF-8 encoding for the entire script
+# Set UTF-8 encoding for the entire script to work properly with OpenAI API
 if hasattr(sys.stdout, 'reconfigure'):
     if sys.stdout.encoding != 'utf-8':
         sys.stdout.reconfigure(encoding='utf-8')
@@ -52,8 +52,7 @@ try:
 except ImportError:
     print("Warning: python-dotenv not available. Make sure to set environment variables manually.", file=sys.stderr)
 
-# Set up the async OpenAI client
-client = AsyncOpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
+# OpenAI client will be created when needed to ensure proper environment variable loading
 
 # Caching for performance
 metadata_cache = {}
@@ -107,7 +106,7 @@ class RecipeProcessor:
         
         try:
             # Make a minimal API call to establish connection
-            await client.chat.completions.create(
+            client.chat.completions.create(
                 model="gpt-3.5-turbo",
                 messages=[{"role": "user", "content": "test"}],
                 max_tokens=1
@@ -122,7 +121,7 @@ class RecipeProcessor:
                 self.emit_progress(f"⚠️ Connection warming failed: {str(e)}")
             # Ignore errors, this is just for warming up
     
-    async def extract_metadata(self, url: str) -> Tuple[str, str, Dict[str, Any]]:
+    def extract_metadata(self, url: str) -> Tuple[str, str, Dict[str, Any]]:
         """Extract video metadata using yt-dlp with connection warming"""
         
         if self.streaming_mode:
@@ -167,14 +166,11 @@ class RecipeProcessor:
                 return "", "", {'title': fallback_title}
         
         # Start connection warming in parallel with metadata extraction
-        warmup_task = asyncio.create_task(self.warm_connection())
+        # Warm connection first
+        self.warm_connection()
         
-        # Run metadata extraction in thread pool
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, extract_sync)
-        
-        # Ensure connection is warmed
-        await warmup_task
+        # Run metadata extraction
+        result = extract_sync()
         
         # Add streaming progress for successful extraction
         if self.streaming_mode and result[0]:  # If description exists
@@ -190,7 +186,7 @@ class RecipeProcessor:
         metadata_cache[url] = result
         return result
     
-    async def process_with_gpt(self, description: str, location: str, extra_info: Dict[str, Any]) -> Dict[str, Any]:
+    def process_with_gpt(self, description: str, location: str, extra_info: Dict[str, Any]) -> Dict[str, Any]:
         """Process recipe using GPT with optimized prompt"""
         
         # Check recipe cache
@@ -231,10 +227,14 @@ class RecipeProcessor:
         # Also clean the description one more time to ensure it's ASCII-safe
         safe_description = clean_description.encode('ascii', errors='ignore').decode('ascii')
         
+        # Ensure the preview is also ASCII-safe
+        preview_text = safe_description[:50] + "..." if len(safe_description) > 50 else safe_description
+        preview_text = preview_text.encode('ascii', errors='ignore').decode('ascii')
+        
         if self.streaming_mode:
-            self.emit_progress(f"Cleaned description: {safe_description[:50]}...")
+            self.emit_progress(f"Cleaned description: {preview_text}")
         else:
-            print(f"Cleaned description: {safe_description[:50]}...", file=sys.stderr)
+            print(f"Cleaned description: {preview_text}", file=sys.stderr)
         
         # Optimized prompt for speed and accuracy - ensure all text is ASCII-safe
         safe_context = context.encode('ascii', errors='ignore').decode('ascii') if context else ""
@@ -258,6 +258,17 @@ Return JSON with this exact structure:
 
 Generate a professional-quality recipe that someone could successfully cook."""
         
+        # Create OpenAI client with fresh API key from environment
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            raise ValueError("OPENAI_API_KEY environment variable not set")
+        
+        # Verify API key is valid
+        if len(api_key) < 50 or any(ord(c) > 127 for c in api_key):
+            raise ValueError(f"Invalid API key: length={len(api_key)}, has_unicode={any(ord(c) > 127 for c in api_key)}")
+        
+        client = OpenAI(api_key=api_key)
+        
         try:
             # Debug: Check if prompt is ASCII-safe
             try:
@@ -267,39 +278,48 @@ Generate a professional-quality recipe that someone could successfully cook."""
                 else:
                     print("✅ Prompt is ASCII-safe", file=sys.stderr)
             except UnicodeEncodeError as e:
+                # Find the problematic character
+                problematic_char = prompt[e.start:e.end]
+                char_info = f"Character: '{problematic_char}' (U+{ord(problematic_char):04X})"
                 if self.streaming_mode:
-                    self.emit_progress(f"⚠️ Prompt encoding issue: {e}")
+                    self.emit_progress(f"⚠️ Prompt encoding issue: {str(e)} - {char_info}")
                 else:
-                    print(f"⚠️ Prompt encoding issue: {e}", file=sys.stderr)
-                # Force ASCII encoding
+                    print(f"⚠️ Prompt encoding issue: {str(e)} - {char_info}", file=sys.stderr)
+                
+                # Clean the prompt more aggressively
                 prompt = prompt.encode('ascii', errors='ignore').decode('ascii')
             
-            # Debug: Print first 100 chars of prompt to see what's being sent
-            print(f"DEBUG: Prompt preview: {repr(prompt[:100])}", file=sys.stderr)
+            # Final Unicode cleaning right before API call
+            prompt = prompt.encode('ascii', errors='ignore').decode('ascii')
             
             # Connection should already be warm from pipeline
-            response = await client.chat.completions.create(
-                model="gpt-3.5-turbo",
-                messages=[{
-                    "role": "system", 
-                    "content": "You are a recipe extraction expert. Extract recipe data from the provided text and return ONLY valid JSON. Do not use markdown formatting, code blocks, or any other text. Return pure JSON only. Ensure all strings are properly escaped and the JSON is complete."
-                }, {
-                    "role": "user", 
-                    "content": prompt
-                }],
-                temperature=0,
-                max_tokens=2000  # Increased for complex recipes
-            )
+            try:
+                # Ensure system message is also ASCII-safe
+                system_msg = "You are a recipe extraction expert. Extract recipe data from the provided text and return ONLY valid JSON. Do not use markdown formatting, code blocks, or any other text. Return pure JSON only. Ensure all strings are properly escaped and the JSON is complete."
+                system_msg = system_msg.encode('ascii', errors='ignore').decode('ascii')
+                
+                response = client.chat.completions.create(
+                    model="gpt-3.5-turbo",
+                    messages=[{
+                        "role": "system", 
+                        "content": system_msg
+                    }, {
+                        "role": "user", 
+                        "content": prompt
+                    }],
+                    temperature=0,
+                    max_tokens=2000  # Increased for complex recipes
+                )
+            except Exception as api_error:
+                # Make sure API error is ASCII-safe
+                safe_api_error = str(api_error).encode('ascii', errors='ignore').decode('ascii')
+                print(f"OpenAI API call failed: {safe_api_error}", file=sys.stderr)
+                raise
             
             if self.streaming_mode:
                 self.emit_progress("🍽️ Calculating nutrition & costs...")
             
             content = response.choices[0].message.content.strip()
-            
-            # Debug: Print raw response for troubleshooting
-            print(f"DEBUG: Raw AI response length: {len(content)}", file=sys.stderr)
-            print(f"DEBUG: Response preview: {repr(content[:200])}", file=sys.stderr)
-            print(f"DEBUG: Response suffix: {repr(content[-100:])}", file=sys.stderr)
             
             # Try to parse JSON with better error handling
             try:
@@ -337,7 +357,7 @@ Generate a professional-quality recipe that someone could successfully cook."""
                     print(f"Successfully parsed fixed JSON", file=sys.stderr)
                 except json.JSONDecodeError as e2:
                     print(f"Still failed after fixing: {e2}", file=sys.stderr)
-                    print(f"Final content preview: {repr(fixed_content[:200])}", file=sys.stderr)
+                    # Content has been cleaned and is ready for parsing
                     # Return a fallback structure
                     raise Exception(f"Invalid JSON response from AI: {str(e)}")
             
@@ -359,7 +379,7 @@ Generate a professional-quality recipe that someone could successfully cook."""
             print(f"GPT processing failed: {error_msg}", file=sys.stderr)
             raise
 
-async def process_video(url: str, location: str, streaming_mode: bool = False) -> Dict[str, Any]:
+def process_video(url: str, location: str, streaming_mode: bool = False) -> Dict[str, Any]:
     """Main processing function with pipeline optimization and optional streaming"""
     
     start_time = time.time()
@@ -373,7 +393,7 @@ async def process_video(url: str, location: str, streaming_mode: bool = False) -
     try:
         # Step 1: Extract metadata (with connection warming in parallel)
         metadata_start = time.time()
-        description, thumbnail_url, extra_info = await processor.extract_metadata(url)
+        description, thumbnail_url, extra_info = processor.extract_metadata(url)
         metadata_time = time.time() - metadata_start
         
         print(f"📊 Metadata + warmup took: {metadata_time:.2f}s", file=sys.stderr)
@@ -385,7 +405,7 @@ async def process_video(url: str, location: str, streaming_mode: bool = False) -
         
         # Step 2: Process with GPT (connection already warm)
         gpt_start = time.time()
-        recipe = await processor.process_with_gpt(description, location, extra_info)
+        recipe = processor.process_with_gpt(description, location, extra_info)
         gpt_time = time.time() - gpt_start
         print(f"🤖 GPT processing took: {gpt_time:.2f}s", file=sys.stderr)
         
@@ -455,7 +475,7 @@ async def main():
         print()
     
     try:
-        recipe = await process_video(url, location, streaming_mode=streaming_mode)
+        recipe = process_video(url, location, streaming_mode=streaming_mode)
         
         # Only print JSON for non-streaming mode (streaming mode handles output internally)
         if not streaming_mode:

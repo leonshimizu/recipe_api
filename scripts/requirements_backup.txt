@@ -1,0 +1,12 @@
+openai==1.57.4
+openai-whisper
+yt-dlp==2025.1.12
+Flask==2.3.2
+Flask-Cors==3.0.10
+torch
+Pillow
+numpy
+gunicorn
+python-dotenv==1.0.0
+aiohttp==3.9.1
+asyncio
