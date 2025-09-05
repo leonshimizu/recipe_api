@@ -17,7 +17,9 @@ class Recipe < ApplicationRecord
     python_path = Rails.root.join('scripts', 'venv', 'bin', 'python')
     
     # Build command with proper error handling and environment variables
-    api_key = File.read(Rails.root.join('.env')).match(/OPENAI_API_KEY=(.+)/)&.captures&.first
+    api_key = ENV['OPENAI_API_KEY']
+    raise StandardError, "OPENAI_API_KEY environment variable not set" unless api_key.present?
+    
     command = "cd #{Rails.root} && OPENAI_API_KEY='#{api_key}' #{python_path} #{script_path} '#{url}' '#{location}'"
     
     Rails.logger.info "Executing: #{command}"
