@@ -22,7 +22,9 @@ class Recipe < ApplicationRecord
     
     command = "cd #{Rails.root} && OPENAI_API_KEY='#{api_key}' #{python_path} #{script_path} '#{url}' '#{location}'"
     
-    Rails.logger.info "Executing: #{command}"
+    # Log command without exposing the API key
+    safe_command = "cd #{Rails.root} && OPENAI_API_KEY='[REDACTED]' #{python_path} #{script_path} '#{url}' '#{location}'"
+    Rails.logger.info "Executing: #{safe_command}"
     
     begin
           # Execute with timeout to prevent hanging (capture only stdout for JSON)
